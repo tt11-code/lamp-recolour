@@ -10,29 +10,37 @@
   #warning { color: #ffc46b; margin: 8px 0; }
   #stage { position: relative; }
   #stage > * { display: block; width: 100%; border-radius: 6px; }
-  video { background: #000; }
+  video { background: #000; aspect-ratio: 16 / 9; }
   #view { position: absolute; inset: 0; height: 100%; }
-  #view[hidden], #controls[hidden] { display: none; }
-  #controls { display: flex; flex-wrap: wrap; gap: 24px; align-items: center; margin: 12px 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; margin: 12px 0; }
+  [hidden] { display: none !important; }
+  fieldset { display: flex; flex-wrap: wrap; gap: 8px 16px; border: 1px solid #444; border-radius: 6px; }
   label { display: flex; gap: 8px; align-items: center; }
-  button { font: inherit; padding: 8px 16px; margin: 4px 0 12px; cursor: pointer; }
+  button, select { font: inherit; padding: 8px 16px; cursor: pointer; }
   #fps { color: #aaa; }
 </style>
 <h1>Lamp recolour</h1>
-<p id="status" role="status">Rest the laptop somewhere steady, point it at the lamp and turn the lamp ON. Video stays on this device and nothing is saved.</p>
+<p id="status" role="status">Rest the camera somewhere steady, pointing at your lamps. Video stays on this device and nothing is saved.</p>
 <p id="warning" role="alert"></p>
-<button id="next">Start camera</button>
+<div class="row">
+  <label id="countLabel">Lamps to recolour <select id="count"><option>1</option><option>2</option><option>3</option></select></label>
+  <button id="next">Start camera</button>
+  <button id="sample" hidden>Try a sample room</button>
+  <button id="save" hidden>Save sample photos</button>
+</div>
 <div id="stage"><video id="video" autoplay muted playsinline></video><canvas id="view" hidden></canvas></div>
 <div id="controls" hidden>
-  <label>Colour <input type="color" id="colour" value="#ff2000"></label>
-  <label>Brightness <input type="range" id="brightness" min="0" max="3" step="0.05" value="1"></label>
-  <label><input type="checkbox" id="before"> Show before</label>
-  <span id="fps"></span>
+  <div id="lamps" class="row"></div>
+  <div class="row">
+    <label><input type="checkbox" id="before"> Show before</label>
+    <label id="handheldLabel"><input type="checkbox" id="handheld"> Handheld (experimental)</label>
+    <span id="fps"></span>
+  </div>
 </div>
 <script>
 const $ = id => document.getElementById(id);
 const video = $('video'), button = $('next'), view = $('view');
-const FRAMES = 30;
+const FRAMES = 30, MAX_LAMPS = 3;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const say = text => { $('status').textContent = text; };
 const warn = text => { if ($('warning').textContent !== text) $('warning').textContent = text; };
@@ -43,6 +51,7 @@ const toLinear = Float32Array.from({ length: 256 }, (_, i) => {
   const v = i / 255;
   return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
 });
+const toSrgb = v => 255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
 
 // ---- Camera ----
 let track, original, applied = [];
@@ -83,9 +92,9 @@ const nextFrame = () => new Promise((resolve, reject) => {
 });
 
 const grabCtx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
-function pixels(w, h) {
+function pixels(w, h, from = video) {
   if (grabCtx.canvas.width !== w || grabCtx.canvas.height !== h) Object.assign(grabCtx.canvas, { width: w, height: h });
-  grabCtx.drawImage(video, 0, 0, w, h);
+  grabCtx.drawImage(from, 0, 0, w, h);
   return grabCtx.getImageData(0, 0, w, h).data;
 }
 
@@ -103,23 +112,36 @@ async function capture() {
   return mean;
 }
 
-// How much of each pixel's light comes from the lamp, 0 to 255 per colour channel.
-function lampMap(on, off) {
-  const map = new Uint8Array(on.length / 3 * 4).fill(255);
-  let sumOn = 0, sumLamp = 0, brighter = 0;
-  for (let i = 0; i < on.length; i++) {
-    const lamp = on[i] - off[i];
-    sumOn += on[i];
-    sumLamp += lamp;
-    if (lamp < -0.01) brighter++;
-    map[Math.floor(i / 3) * 4 + i % 3] = on[i] > 0 ? Math.max(0, lamp / on[i]) * 255 : 0;
+// Splits the room into each lamp's own light. alone[n] is the room with only lamp n on;
+// the last lamp is whatever light the others do not explain.
+function splitLights(total, off, alone) {
+  const lights = alone.map(room => room.map((v, i) => Math.max(0, v - off[i])));
+  lights.push(total.map((v, i) => Math.max(0, lights.reduce((left, light) => left - light[i], v - off[i]))));
+  let brighter = 0;
+  for (const room of [off, ...alone]) {
+    let count = 0;
+    for (let i = 0; i < total.length; i++) if (room[i] - total[i] > 0.01) count++;
+    brighter = Math.max(brighter, count / total.length);
   }
-  return { map, lampShare: sumOn ? sumLamp / sumOn : 0, brighter: brighter / on.length };
+  return { lights, brighter };
+}
+
+// How much of each pixel's light comes from each lamp, 0 to 255 per colour channel.
+function shareMaps(total, lights) {
+  const maps = lights.map(() => new Uint8Array(total.length / 3 * 4).fill(255));
+  for (let i = 0; i < total.length; i++) {
+    let sum = total[i];
+    const lit = lights.reduce((a, light) => a + light[i], 0);
+    if (lit > sum) sum = lit;
+    const p = Math.floor(i / 3) * 4 + i % 3;
+    maps.forEach((map, n) => { map[p] = sum > 0 ? lights[n][i] / sum * 255 : 0; });
+  }
+  return maps;
 }
 
 // ---- Drawing ----
 const gl = view.getContext('webgl2');
-let uniforms;
+const uniforms = {};
 function setUpDrawing() {
   const program = gl.createProgram();
   for (const [type, source] of [[gl.VERTEX_SHADER, `#version 300 es
@@ -130,28 +152,38 @@ function setUpDrawing() {
       gl_Position = vec4(p * 2.0 - 1.0, 0, 1);
     }`], [gl.FRAGMENT_SHADER, `#version 300 es
     precision highp float;
-    uniform sampler2D frame, lampShare;
-    uniform vec3 tint;
+    uniform sampler2D frame, lamp0, lamp1, lamp2;
+    uniform vec3 tints[${MAX_LAMPS}];
+    uniform mat3 toSetup;
+    uniform float aspect;
     in vec2 uv;
     out vec4 result;
     vec3 linear(vec3 v) { return mix(v / 12.92, pow((v + 0.055) / 1.055, vec3(2.4)), step(0.04045, v)); }
     vec3 srgb(vec3 v) { return mix(v * 12.92, 1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, v)); }
     void main() {
-      vec3 share = texture(lampShare, uv).rgb;
-      // Keep the room's other light and recolour only the lamp's part.
-      vec3 light = linear(texture(frame, uv).rgb) * (1.0 - share + share * tint);
+      // Where this pixel was when the room was measured.
+      vec2 size = vec2(2.0, 2.0 * aspect);
+      vec3 p = toSetup * vec3((uv - 0.5) * size, 1.0);
+      vec2 at = p.xy / p.z / size + 0.5;
+      // Keep the room's other light and recolour only each lamp's part.
+      vec3 gain = vec3(1.0)
+        + texture(lamp0, at).rgb * (tints[0] - 1.0)
+        + texture(lamp1, at).rgb * (tints[1] - 1.0)
+        + texture(lamp2, at).rgb * (tints[2] - 1.0);
+      vec3 light = linear(texture(frame, uv).rgb) * max(gain, 0.0);
       result = vec4(srgb(clamp(light, 0.0, 1.0)), 1);
     }`]]) {
     const shader = gl.createShader(type);
     gl.shaderSource(shader, source);
     gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error('Could not set up graphics: ' + gl.getShaderInfoLog(shader));
     gl.attachShader(program, shader);
   }
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error('Could not set up graphics: ' + gl.getProgramInfoLog(program));
   gl.useProgram(program);
-  uniforms = { tint: gl.getUniformLocation(program, 'tint') };
-  ['frame', 'lampShare'].forEach((name, unit) => {
+  for (const name of ['tints', 'toSetup', 'aspect']) uniforms[name] = gl.getUniformLocation(program, name);
+  ['frame', 'lamp0', 'lamp1', 'lamp2'].forEach((name, unit) => {
     gl.uniform1i(gl.getUniformLocation(program, name), unit);
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
@@ -160,12 +192,46 @@ function setUpDrawing() {
   });
 }
 
-function draw() {
-  // shortcut: assumes the lamp looks white to the locked camera, measure its colour if picks come out wrong.
-  const hex = $('colour').value, brightness = Number($('brightness').value);
-  gl.uniform3f(uniforms.tint, ...[1, 3, 5].map(i => toLinear[parseInt(hex.slice(i, i + 2), 16)] * brightness));
+function loadMaps(maps, w, h) {
+  view.width = w;
+  view.height = h;
+  gl.viewport(0, 0, w, h);
+  gl.uniform1f(uniforms.aspect, h / w);
+  for (let n = 0; n < MAX_LAMPS; n++) {
+    gl.activeTexture(gl.TEXTURE1 + n);
+    if (maps[n]) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, maps[n]);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+  }
+}
+
+const IDENTITY = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+let lampInputs = [];
+const COLOURS = ['#ff2000', '#2040ff', '#20ff60'];
+function buildControls(count) {
+  lampInputs = Array.from({ length: count }, (_, n) => {
+    const box = document.createElement('fieldset');
+    box.innerHTML = `<legend>Lamp ${n + 1}</legend>
+      <label><input type="checkbox" checked> On</label>
+      <label>Colour <input type="color" value="${COLOURS[n]}"></label>
+      <label>Brightness <input type="range" min="0" max="3" step="0.05" value="1"></label>`;
+    const [on, colour, brightness] = box.querySelectorAll('input');
+    return { box, on, colour, brightness };
+  });
+  $('lamps').replaceChildren(...lampInputs.map(l => l.box));
+  $('before').checked = $('handheld').checked = false;
+}
+
+// shortcut: assumes each lamp looks white to the locked camera, measure its colour if picks come out wrong.
+function draw(source, toSetup = IDENTITY) {
+  const tints = new Float32Array(MAX_LAMPS * 3).fill(1);
+  if (!$('before').checked) lampInputs.forEach(({ on, colour, brightness }, n) => {
+    const level = on.checked ? Number(brightness.value) : 0;
+    for (let c = 0; c < 3; c++) tints[n * 3 + c] = toLinear[parseInt(colour.value.slice(1 + c * 2, 3 + c * 2), 16)] * level;
+  });
+  gl.uniform3fv(uniforms.tints, tints);
+  gl.uniformMatrix3fv(uniforms.toSetup, true, toSetup);
   gl.activeTexture(gl.TEXTURE0);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
 
@@ -198,84 +264,310 @@ function sceneChanged(now, reference) {
   return changed / now.length > 0.35;
 }
 
+// ---- Handheld: lining the live picture up with the setup picture ----
+// Matrices are row by row. Positions run from -1 to 1 across the picture width.
+const multiply = (a, b) => a.map((_, i) => {
+  const r = Math.floor(i / 3) * 3, c = i % 3;
+  return a[r] * b[c] + a[r + 1] * b[c + 3] + a[r + 2] * b[c + 6];
+});
+function invert([a, b, c, d, e, f, g, h, i]) {
+  const det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+  return [e * i - f * h, c * h - b * i, b * f - c * e, f * g - d * i, a * i - c * g, c * d - a * f, d * h - e * g, b * g - a * h, a * e - b * d].map(v => v / det);
+}
+
+// Solves the 8 by 8 system a·x = b, or returns null if there is no reliable answer.
+function solve(a, b) {
+  const n = 8;
+  for (let c = 0; c < n; c++) {
+    let pivot = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(a[r * n + c]) > Math.abs(a[pivot * n + c])) pivot = r;
+    if (Math.abs(a[pivot * n + c]) < 1e-9) return null;
+    if (pivot !== c) {
+      for (let k = 0; k < n; k++) [a[c * n + k], a[pivot * n + k]] = [a[pivot * n + k], a[c * n + k]];
+      [b[c], b[pivot]] = [b[pivot], b[c]];
+    }
+    for (let r = c + 1; r < n; r++) {
+      const m = a[r * n + c] / a[c * n + c];
+      for (let k = c; k < n; k++) a[r * n + k] -= m * a[c * n + k];
+      b[r] -= m * b[c];
+    }
+  }
+  const x = new Array(n);
+  for (let r = n - 1; r >= 0; r--) {
+    let sum = b[r];
+    for (let k = r + 1; k < n; k++) sum -= a[r * n + k] * x[k];
+    x[r] = sum / a[r * n + r];
+  }
+  return x;
+}
+
+// Square root evens out dark and bright areas, and the blur hides camera noise.
+function smooth(grey) {
+  const out = new Float32Array(grey.length), root = grey.map(Math.sqrt);
+  for (let y = 0; y < SH; y++)
+    for (let x = 0; x < SW; x++) {
+      let sum = 0;
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dx = -1; dx <= 1; dx++)
+          sum += root[Math.min(SH - 1, Math.max(0, y + dy)) * SW + Math.min(SW - 1, Math.max(0, x + dx))];
+      out[y * SW + x] = sum / 9;
+    }
+  return out;
+}
+
+// Follows the camera by matching the sharpest detail in each small block of the setup picture.
+// shortcut: treats the room as flat, so near objects slip when the camera moves sideways; fixing that needs a 3D scan.
+function makeTracker(reference) {
+  const setup = smooth(reference), half = SW / 2, points = [];
+  for (let by = 4; by + 4 <= SH - 4; by += 4)
+    for (let bx = 4; bx + 4 <= SW - 4; bx += 4) {
+      let best = null, bestSize = 0.02;
+      for (let y = by; y < by + 4; y++)
+        for (let x = bx; x < bx + 4; x++) {
+          const i = y * SW + x, gx = (setup[i + 1] - setup[i - 1]) / 2, gy = (setup[i + SW] - setup[i - SW]) / 2;
+          const size = Math.hypot(gx, gy);
+          if (size > bestSize) { bestSize = size; best = { x, y, gx: gx * half, gy: gy * half, value: setup[i] }; }
+        }
+      if (!best) continue;
+      const x = (best.x + 0.5 - half) / half, y = (best.y + 0.5 - SH / 2) / half, { gx, gy, value } = best, g = -(gx * x + gy * y);
+      points.push({ x, y, px: best.x, py: best.y, value, j: [gx * x, gx * y, gx, gy * x, gy * y, gy, g * x, g * y] });
+    }
+
+  // toLive maps setup positions to live ones. Returns the improved map and the fraction of points that match.
+  function refine(live, toLive) {
+    for (let pass = 0; ; pass++) {
+      const a = new Float64Array(64), b = new Float64Array(8), h = toLive;
+      let matched = 0;
+      for (const { x, y, value, j } of points) {
+        const w = h[6] * x + h[7] * y + h[8];
+        const px = (h[0] * x + h[1] * y + h[2]) / w * half + half - 0.5, py = (h[3] * x + h[4] * y + h[5]) / w * half + SH / 2 - 0.5;
+        if (!(px >= 0 && py >= 0 && px < SW - 1 && py < SH - 1)) continue;
+        const ix = Math.floor(px), iy = Math.floor(py), fx = px - ix, fy = py - iy, i = iy * SW + ix;
+        const seen = (live[i] * (1 - fx) + live[i + 1] * fx) * (1 - fy) + (live[i + SW] * (1 - fx) + live[i + SW + 1] * fx) * fy;
+        const r = seen - value;
+        if (Math.abs(r) < 0.06) matched++;
+        // Points that disagree a lot, such as a moving hand, count for little.
+        const weight = 1 / (1 + (r / 0.05) ** 2) ** 2;
+        for (let m = 0; m < 8; m++) {
+          b[m] += weight * j[m] * r;
+          for (let n = m; n < 8; n++) a[m * 8 + n] += weight * j[m] * j[n];
+        }
+      }
+      const match = points.length ? matched / points.length : 0;
+      if (pass === 8) return { toLive, match };
+      for (let m = 0; m < 8; m++) {
+        a[m * 9] = a[m * 9] * 1.001 + 1e-4;
+        for (let n = 0; n < m; n++) a[m * 8 + n] = a[n * 8 + m];
+      }
+      const d = solve(a, b);
+      if (!d) return { toLive, match: 0 };
+      const next = multiply(toLive, invert([1 + d[0], d[1], d[2], d[3], 1 + d[4], d[5], d[6], d[7], 1])).map((v, _, all) => v / all[8]);
+      if (!next.every(Number.isFinite)) return { toLive, match: 0 };
+      toLive = next;
+      if (Math.max(...d.map(Math.abs)) < 1e-4) return { toLive, match };
+    }
+  }
+
+  // Tries a grid of shifts, to find the place again after losing it.
+  function search(live) {
+    let best = [0, 0], bestError = Infinity;
+    for (let dy = -40; dy <= 40; dy += 4)
+      for (let dx = -60; dx <= 60; dx += 4) {
+        let error = 0;
+        for (let k = 0; k < points.length; k += 4) {
+          const x = points[k].px + dx, y = points[k].py + dy;
+          error += x < 0 || y < 0 || x >= SW || y >= SH ? 0.1 : Math.min(0.1, Math.abs(live[y * SW + x] - points[k].value));
+        }
+        if (error < bestError) { bestError = error; best = [dx, dy]; }
+      }
+    return [1, 0, best[0] / half, 0, 1, best[1] / half, 0, 0, 1];
+  }
+
+  let toLive = IDENTITY, toSetup = IDENTITY;
+  return {
+    enoughDetail: points.length >= 200,
+    follow(grey) {
+      const live = smooth(grey);
+      let result = refine(live, toLive);
+      if (result.match < 0.5) result = refine(live, search(live));
+      const found = result.match >= 0.5;
+      if (found) { toLive = result.toLive; toSetup = invert(toLive); }
+      return { found, toSetup };
+    },
+  };
+}
+
 // ---- Flow ----
-const clicked = label => new Promise(resolve => {
-  button.textContent = label;
-  button.disabled = false;
-  button.onclick = () => { button.disabled = true; resolve(); };
+const clicked = (label, on = button) => new Promise(resolve => {
+  if (label) on.textContent = label;
+  on.disabled = false;
+  on.onclick = () => { on.disabled = true; resolve(on); };
 });
 
-async function setUp() {
+async function setUp(count) {
   const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
   track = stream.getVideoTracks()[0];
   video.srcObject = stream;
   await video.play();
-  SH = Math.round(SW * video.videoHeight / video.videoWidth);
+  const w = video.videoWidth, h = video.videoHeight;
+  video.style.aspectRatio = `${w} / ${h}`;
+  SH = Math.round(SW * h / w);
+  const many = count > 1;
 
-  say('Check the lamp is ON and you can see it, or its glow, in the picture.');
-  await clicked('The lamp is on');
+  say(many ? `Turn ALL ${count} lamps ON and check you can see them, or their glow, in the picture.` : 'Turn the lamp ON and check you can see it, or its glow, in the picture.');
+  await clicked(many ? 'All lamps are on' : 'The lamp is on');
   say('Letting the camera settle, then locking it…');
   await sleep(2000);
   const locked = await lock();
-  const on = await capture();
+  const total = await capture();
   const reference = smallFrame();
 
-  say('Now turn the lamp OFF. Leave everything else alone, including the laptop.');
-  await clicked('The lamp is off');
-  const { map, lampShare, brighter } = lampMap(on, await capture());
-  if (lampShare < 0.1) throw new Error('the lamp made too little difference. Move it closer or dim the other lights, then try again.');
+  say(`Now turn ${many ? 'ALL the lamps' : 'the lamp'} OFF. Leave everything else alone, including the camera.`);
+  await clicked(many ? 'All lamps are off' : 'The lamp is off');
+  const off = await capture();
+  const alone = [];
+  for (let n = 1; n < count; n++) {
+    say(`Turn on ONLY lamp ${n}. Keep the other lamps off.`);
+    await clicked(`Only lamp ${n} is on`);
+    alone.push(await capture());
+  }
 
-  view.width = video.videoWidth;
-  view.height = video.videoHeight;
-  gl.viewport(0, 0, view.width, view.height);
-  gl.activeTexture(gl.TEXTURE1);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, view.width, view.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, map);
+  say('Working out the light…');
+  await sleep(50);
+  const { lights, brighter } = splitLights(total, off, alone);
+  const sum = a => a.reduce((x, y) => x + y, 0), all = sum(total);
+  lights.forEach((light, n) => {
+    if (!(sum(light) / all >= (many ? 0.03 : 0.1)))
+      throw new Error(`${many ? `lamp ${n + 1}` : 'the lamp'} made too little difference. Move it closer or dim the other lights, then try again.`);
+  });
+  loadMaps(shareMaps(total, lights), w, h);
 
-  say('Turn the lamp back ON.');
-  await clicked('The lamp is back on');
-  return { reference, unreliable: !locked || brighter > 0.02 };
+  say(`Turn ${many ? 'ALL the lamps' : 'the lamp'} back ON.`);
+  await clicked(many ? 'All lamps are back on' : 'The lamp is back on');
+  return { reference, off, lights, w, h, unreliable: !locked || brighter > 0.02 };
 }
 
-async function live({ reference, unreliable }) {
+async function live({ reference, off, lights, w, h, unreliable }) {
   const setupWarning = unreliable ? 'This camera kept adjusting itself, so the colours may be wrong. Try another camera.' : '';
-  let running = true, changedFor = 0, frames = 0, since = performance.now();
-  $('before').checked = false;
-  $('controls').hidden = view.hidden = false;
+  const tracker = makeTracker(reference);
+  let running = true, changedFor = 0, lostSince = 0, frames = 0, since = performance.now();
+  buildControls(lights.length);
+  $('fps').textContent = '';
+  $('controls').hidden = view.hidden = $('handheldLabel').hidden = false;
+  if (new URLSearchParams(location.search).has('make-sample')) {
+    $('save').hidden = false;
+    $('save').onclick = () => saveSample(off, lights, w, h).catch(e => warn('Could not save: ' + e.message));
+  }
   warn(setupWarning);
-  say('Live. Pick a colour for the lamp.');
-  const redo = clicked('Redo setup');
-  redo.then(() => { running = false; });
+  say(`Live. Pick a colour for ${lights.length > 1 ? 'each lamp' : 'the lamp'}. Leave the real lamp${lights.length > 1 ? 's' : ''} on.`);
+  clicked('Redo setup').then(() => { running = false; });
   try {
     while (running) {
       await nextFrame();
-      draw();
+      const now = performance.now(), handheld = $('handheld').checked;
+      if (!handheld) {
+        lostSince = 0;
+        draw(video);
+      } else if (!tracker.enoughDetail) {
+        draw(video);
+        warn('This view is too plain to follow. Redo setup with more furniture or pictures in view.');
+      } else {
+        const { found, toSetup } = tracker.follow(smallFrame());
+        draw(video, toSetup);
+        lostSince = found ? 0 : lostSince || now;
+        warn(lostSince && now - lostSince > 500 ? 'Lost my place. Move the camera back to where you did the setup.' : setupWarning);
+      }
       frames++;
-      const elapsed = performance.now() - since;
-      if (elapsed < 1000) continue;
-      $('fps').textContent = `${(frames * 1000 / elapsed).toFixed(0)} frames per second`;
+      if (now - since < 1000) continue;
+      $('fps').textContent = `${(frames * 1000 / (now - since)).toFixed(0)} frames per second`;
       frames = 0;
-      since = performance.now();
+      since = now;
+      if (handheld) { changedFor = 0; continue; }
       changedFor = sceneChanged(smallFrame(), reference) ? changedFor + 1 : 0;
-      warn(changedFor >= 3 ? 'The camera moved, the lamp is off or the room changed. Put it back, or redo setup.' : setupWarning);
+      warn(changedFor >= 3 ? 'The camera moved, a lamp is off or the room changed. Put it back, or redo setup.' : setupWarning);
     }
   } finally {
-    $('controls').hidden = view.hidden = true;
+    $('controls').hidden = view.hidden = $('save').hidden = true;
     warn('');
   }
 }
 
-$('before').onchange = () => { view.hidden = $('before').checked; };
+// ---- Sample room ----
+function toCanvas(light, w, h) {
+  const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  const ctx = canvas.getContext('2d'), image = ctx.createImageData(w, h);
+  for (let p = 0, i = 0; p < image.data.length; p += 4) {
+    for (let c = 0; c < 3; c++) image.data[p + c] = toSrgb(Math.max(0, light[i++]));
+    image.data[p + 3] = 255;
+  }
+  ctx.putImageData(image, 0, 0);
+  return canvas;
+}
+
+// Only reachable with ?make-sample in the address. Downloads the photos the sample room is built from.
+async function saveSample(off, lights, w, h) {
+  for (const [name, light] of [['off', off], ...lights.map((l, n) => [`lamp${n + 1}`, l])]) {
+    const blob = await new Promise(r => toCanvas(light, w, h).toBlob(r, 'image/jpeg', 0.95));
+    const link = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: `sample-${name}.jpg` });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    await sleep(300);
+  }
+  say('Saved to your Downloads folder.');
+}
+
+async function sampleRoom(count) {
+  say('Loading the sample room…');
+  const images = await Promise.all(['off', ...Array.from({ length: count }, (_, n) => `lamp${n + 1}`)].map(async name => {
+    const image = Object.assign(new Image(), { src: `sample/${name}.jpg` });
+    await image.decode();
+    return image;
+  }));
+  const w = images[0].naturalWidth, h = images[0].naturalHeight;
+  const [off, ...lights] = images.map(image => {
+    const d = pixels(w, h, image), light = new Float32Array(w * h * 3);
+    for (let p = 0, i = 0; p < d.length; p += 4) for (let c = 0; c < 3; c++) light[i++] = toLinear[d[p + c]];
+    return light;
+  });
+  const total = off.map((v, i) => lights.reduce((a, light) => a + light[i], v));
+  const room = toCanvas(total, w, h);
+  loadMaps(shareMaps(total, lights), w, h);
+  buildControls(count);
+  video.style.aspectRatio = `${w} / ${h}`;
+  $('fps').textContent = '';
+  $('handheldLabel').hidden = true;
+  $('controls').hidden = view.hidden = false;
+  $('controls').oninput = () => draw(room);
+  draw(room);
+  say('A real room, photographed with each lamp on. Pick a colour for each lamp.');
+  try { await clicked('Use my own lamps'); }
+  finally {
+    $('controls').oninput = null;
+    $('controls').hidden = view.hidden = true;
+  }
+}
 
 async function main() {
   if (!gl) { say('This browser cannot run the live effect. Try Chrome.'); button.disabled = true; return; }
-  setUpDrawing();
-  let ask = 'Start camera';
+  try { setUpDrawing(); } catch (e) { say(e.message); button.disabled = true; return; }
+  const welcome = $('status').textContent;
+  // The sample button stays hidden until there are sample photos.
+  const sampleLamps = await fetch('sample/room.json').then(r => r.ok ? r.json() : null).then(r => r?.lamps ?? 0).catch(() => 0);
+  if (sampleLamps && matchMedia('(pointer: coarse)').matches) say('On a phone, try the sample room. Using your own lamps works best in Chrome on a laptop.');
+  let label = 'Start camera';
   for (;;) {
-    if (ask) await clicked(ask);
-    ask = '';
-    try { await live(await setUp()); }
-    catch (e) {
-      ask = 'Try again';
+    $('countLabel').hidden = false;
+    $('sample').hidden = !sampleLamps;
+    const choice = await Promise.race([clicked(label), clicked('', $('sample'))]);
+    $('countLabel').hidden = $('sample').hidden = true;
+    button.disabled = true;
+    label = 'Start camera';
+    try {
+      if (choice === button) await live(await setUp(Number($('count').value)));
+      else await sampleRoom(sampleLamps);
+      say(welcome);
+    } catch (e) {
+      label = 'Try again';
       say(e.name === 'NotAllowedError' ? 'Camera access was blocked. Allow it in the address bar, then try again.' : 'Stopped: ' + e.message);
     }
     await release();
