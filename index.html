@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Lamp recolour</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; background: #161616; color: #eee; max-width: 960px; margin: 16px auto; padding: 0 16px; }
+  h1 { font-size: 22px; margin: 0; }
+  #status { min-height: 48px; margin: 8px 0; }
+  #warning { color: #ffc46b; margin: 8px 0; }
+  #stage { position: relative; }
+  #stage > * { display: block; width: 100%; border-radius: 6px; }
+  video { background: #000; }
+  #view { position: absolute; inset: 0; height: 100%; }
+  #view[hidden], #controls[hidden] { display: none; }
+  #controls { display: flex; flex-wrap: wrap; gap: 24px; align-items: center; margin: 12px 0; }
+  label { display: flex; gap: 8px; align-items: center; }
+  button { font: inherit; padding: 8px 16px; margin: 4px 0 12px; cursor: pointer; }
+  #fps { color: #aaa; }
+</style>
+<h1>Lamp recolour</h1>
+<p id="status" role="status">Rest the laptop somewhere steady, point it at the lamp and turn the lamp ON. Video stays on this device and nothing is saved.</p>
+<p id="warning" role="alert"></p>
+<button id="next">Start camera</button>
+<div id="stage"><video id="video" autoplay muted playsinline></video><canvas id="view" hidden></canvas></div>
+<div id="controls" hidden>
+  <label>Colour <input type="color" id="colour" value="#ff2000"></label>
+  <label>Brightness <input type="range" id="brightness" min="0" max="3" step="0.05" value="1"></label>
+  <label><input type="checkbox" id="before"> Show before</label>
+  <span id="fps"></span>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), button = $('next'), view = $('view');
+const FRAMES = 30;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const say = text => { $('status').textContent = text; };
+const warn = text => { if ($('warning').textContent !== text) $('warning').textContent = text; };
+
+// Light only adds up correctly in linear values, not in the camera's sRGB values.
+// shortcut: assumes the webcam uses the standard sRGB curve, calibrate if recoloured areas look wrong.
+const toLinear = Float32Array.from({ length: 256 }, (_, i) => {
+  const v = i / 255;
+  return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+});
+
+// ---- Camera ----
+let track, original, applied = [];
+const LOCKS = [['exposureMode', 'exposureTime'], ['whiteBalanceMode', 'colorTemperature'], ['focusMode', 'focusDistance']];
+
+async function lock() {
+  const caps = track.getCapabilities();
+  original = track.getSettings();
+  for (const [mode, value] of LOCKS) {
+    if (!caps[mode]?.includes('manual')) continue;
+    const wanted = { [mode]: 'manual' };
+    if (original[value] !== undefined) wanted[value] = original[value];
+    try {
+      await track.applyConstraints({ advanced: [...applied, wanted] });
+      applied.push(wanted);
+    } catch (e) { console.warn(mode, e); }
+  }
+  await sleep(1000);
+  const now = track.getSettings();
+  return now.exposureMode === 'manual' && now.whiteBalanceMode === 'manual';
+}
+
+// Some webcams keep manual settings after the page closes, so put them back.
+async function release() {
+  if (!track) return;
+  const t = track;
+  track = null;
+  const back = applied.map(w => { const mode = Object.keys(w)[0]; return { [mode]: original[mode] }; });
+  applied = [];
+  try { if (back.length) await t.applyConstraints({ advanced: back }); } catch (e) { console.warn(e); }
+  t.stop();
+}
+addEventListener('pagehide', release);
+
+const nextFrame = () => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('The camera stopped sending video.')), 5000);
+  video.requestVideoFrameCallback(() => { clearTimeout(timer); resolve(); });
+});
+
+const grabCtx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+function pixels(w, h) {
+  if (grabCtx.canvas.width !== w || grabCtx.canvas.height !== h) Object.assign(grabCtx.canvas, { width: w, height: h });
+  grabCtx.drawImage(video, 0, 0, w, h);
+  return grabCtx.getImageData(0, 0, w, h).data;
+}
+
+// Average of several frames, as linear RGB, to remove noise.
+async function capture() {
+  for (let s = 3; s > 0; s--) { say(`Keep still and out of view. Capturing in ${s}…`); await sleep(1000); }
+  say('Capturing…');
+  const w = video.videoWidth, h = video.videoHeight, mean = new Float32Array(w * h * 3);
+  for (let f = 0; f < FRAMES; f++) {
+    await nextFrame();
+    const d = pixels(w, h);
+    for (let p = 0, i = 0; p < d.length; p += 4)
+      for (let c = 0; c < 3; c++) mean[i++] += toLinear[d[p + c]] / FRAMES;
+  }
+  return mean;
+}
+
+// How much of each pixel's light comes from the lamp, 0 to 255 per colour channel.
+function lampMap(on, off) {
+  const map = new Uint8Array(on.length / 3 * 4).fill(255);
+  let sumOn = 0, sumLamp = 0, brighter = 0;
+  for (let i = 0; i < on.length; i++) {
+    const lamp = on[i] - off[i];
+    sumOn += on[i];
+    sumLamp += lamp;
+    if (lamp < -0.01) brighter++;
+    map[Math.floor(i / 3) * 4 + i % 3] = on[i] > 0 ? Math.max(0, lamp / on[i]) * 255 : 0;
+  }
+  return { map, lampShare: sumOn ? sumLamp / sumOn : 0, brighter: brighter / on.length };
+}
+
+// ---- Drawing ----
+const gl = view.getContext('webgl2');
+let uniforms;
+function setUpDrawing() {
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, `#version 300 es
+    out vec2 uv;
+    void main() {
+      vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0;
+      uv = vec2(p.x, 1.0 - p.y);
+      gl_Position = vec4(p * 2.0 - 1.0, 0, 1);
+    }`], [gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float;
+    uniform sampler2D frame, lampShare;
+    uniform vec3 tint;
+    in vec2 uv;
+    out vec4 result;
+    vec3 linear(vec3 v) { return mix(v / 12.92, pow((v + 0.055) / 1.055, vec3(2.4)), step(0.04045, v)); }
+    vec3 srgb(vec3 v) { return mix(v * 12.92, 1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, v)); }
+    void main() {
+      vec3 share = texture(lampShare, uv).rgb;
+      // Keep the room's other light and recolour only the lamp's part.
+      vec3 light = linear(texture(frame, uv).rgb) * (1.0 - share + share * tint);
+      result = vec4(srgb(clamp(light, 0.0, 1.0)), 1);
+    }`]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error('Could not set up graphics: ' + gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  uniforms = { tint: gl.getUniformLocation(program, 'tint') };
+  ['frame', 'lampShare'].forEach((name, unit) => {
+    gl.uniform1i(gl.getUniformLocation(program, name), unit);
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    for (const [key, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+      gl.texParameteri(gl.TEXTURE_2D, key, value);
+  });
+}
+
+function draw() {
+  // shortcut: assumes the lamp looks white to the locked camera, measure its colour if picks come out wrong.
+  const hex = $('colour').value, brightness = Number($('brightness').value);
+  gl.uniform3f(uniforms.tint, ...[1, 3, 5].map(i => toLinear[parseInt(hex.slice(i, i + 2), 16)] * brightness));
+  gl.activeTexture(gl.TEXTURE0);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// ---- Noticing a bumped camera ----
+const SW = 320, SHIFT = 3;
+let SH;
+function smallFrame() {
+  const d = pixels(SW, SH), grey = new Float32Array(SW * SH);
+  for (let i = 0; i < grey.length; i++) grey[i] = (toLinear[d[i * 4]] + toLinear[d[i * 4 + 1]] + toLinear[d[i * 4 + 2]]) / 3;
+  return grey;
+}
+
+// True if the picture lines up better when shifted, or if a large part of it has changed.
+// shortcut: misses nudges under about 1/320 of the picture width.
+function sceneChanged(now, reference) {
+  const error = (dx, dy) => {
+    let sum = 0;
+    for (let y = SHIFT; y < SH - SHIFT; y++)
+      for (let x = SHIFT; x < SW - SHIFT; x++)
+        // The cap stops one moving person from outweighing the rest of the room.
+        sum += Math.min(0.05, Math.abs(now[y * SW + x] - reference[(y + dy) * SW + x + dx]));
+    return sum;
+  };
+  const still = error(0, 0);
+  for (let dy = -SHIFT; dy <= SHIFT; dy++)
+    for (let dx = -SHIFT; dx <= SHIFT; dx++)
+      if (error(dx, dy) < still * 0.6) return true;
+  let changed = 0;
+  for (let i = 0; i < now.length; i++) if (Math.abs(now[i] - reference[i]) > 0.02 + 0.3 * reference[i]) changed++;
+  return changed / now.length > 0.35;
+}
+
+// ---- Flow ----
+const clicked = label => new Promise(resolve => {
+  button.textContent = label;
+  button.disabled = false;
+  button.onclick = () => { button.disabled = true; resolve(); };
+});
+
+async function setUp() {
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+  track = stream.getVideoTracks()[0];
+  video.srcObject = stream;
+  await video.play();
+  SH = Math.round(SW * video.videoHeight / video.videoWidth);
+
+  say('Check the lamp is ON and you can see it, or its glow, in the picture.');
+  await clicked('The lamp is on');
+  say('Letting the camera settle, then locking it…');
+  await sleep(2000);
+  const locked = await lock();
+  const on = await capture();
+  const reference = smallFrame();
+
+  say('Now turn the lamp OFF. Leave everything else alone, including the laptop.');
+  await clicked('The lamp is off');
+  const { map, lampShare, brighter } = lampMap(on, await capture());
+  if (lampShare < 0.1) throw new Error('the lamp made too little difference. Move it closer or dim the other lights, then try again.');
+
+  view.width = video.videoWidth;
+  view.height = video.videoHeight;
+  gl.viewport(0, 0, view.width, view.height);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, view.width, view.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, map);
+
+  say('Turn the lamp back ON.');
+  await clicked('The lamp is back on');
+  return { reference, unreliable: !locked || brighter > 0.02 };
+}
+
+async function live({ reference, unreliable }) {
+  const setupWarning = unreliable ? 'This camera kept adjusting itself, so the colours may be wrong. Try another camera.' : '';
+  let running = true, changedFor = 0, frames = 0, since = performance.now();
+  $('before').checked = false;
+  $('controls').hidden = view.hidden = false;
+  warn(setupWarning);
+  say('Live. Pick a colour for the lamp.');
+  const redo = clicked('Redo setup');
+  redo.then(() => { running = false; });
+  try {
+    while (running) {
+      await nextFrame();
+      draw();
+      frames++;
+      const elapsed = performance.now() - since;
+      if (elapsed < 1000) continue;
+      $('fps').textContent = `${(frames * 1000 / elapsed).toFixed(0)} frames per second`;
+      frames = 0;
+      since = performance.now();
+      changedFor = sceneChanged(smallFrame(), reference) ? changedFor + 1 : 0;
+      warn(changedFor >= 3 ? 'The camera moved, the lamp is off or the room changed. Put it back, or redo setup.' : setupWarning);
+    }
+  } finally {
+    $('controls').hidden = view.hidden = true;
+    warn('');
+  }
+}
+
+$('before').onchange = () => { view.hidden = $('before').checked; };
+
+async function main() {
+  if (!gl) { say('This browser cannot run the live effect. Try Chrome.'); button.disabled = true; return; }
+  setUpDrawing();
+  let ask = 'Start camera';
+  for (;;) {
+    if (ask) await clicked(ask);
+    ask = '';
+    try { await live(await setUp()); }
+    catch (e) {
+      ask = 'Try again';
+      say(e.name === 'NotAllowedError' ? 'Camera access was blocked. Allow it in the address bar, then try again.' : 'Stopped: ' + e.message);
+    }
+    await release();
+  }
+}
+main();
+</script>
+</html>

@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Lamp camera test</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; background: #161616; color: #eee; max-width: 960px; margin: 24px auto; padding: 0 16px; }
+  video, canvas { width: 100%; background: #000; border-radius: 6px; }
+  button { font: inherit; padding: 10px 18px; margin: 12px 0; cursor: pointer; }
+  #status { font-size: 20px; min-height: 60px; }
+  #pics { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  figure { margin: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 16px 0; }
+  td, th { text-align: left; padding: 6px 10px; border-bottom: 1px solid #444; }
+</style>
+<h1>Lamp camera test</h1>
+<p id="status" role="status">Rest the laptop somewhere steady, point it at the lamp and turn the lamp ON. Video stays on this device and nothing is saved.</p>
+<button id="next">Start camera</button>
+<video id="video" autoplay muted playsinline></video>
+<div id="report" hidden>
+  <table><thead><tr><th>Check</th><th>Result</th><th>Measured</th></tr></thead><tbody id="rows"></tbody></table>
+  <div id="pics">
+    <figure><canvas id="cOn"></canvas><figcaption>Lamp on</figcaption></figure>
+    <figure><canvas id="cOff"></canvas><figcaption>Lamp off</figcaption></figure>
+    <figure><canvas id="cLamp"></canvas><figcaption>The lamp's light only</figcaption></figure>
+    <figure><canvas id="cRed"></canvas><figcaption>Lamp recoloured red</figcaption></figure>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), button = $('next');
+const W = 640, FRAMES = 30;
+let H = 360;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const say = text => { $('status').textContent = text; };
+
+// Light only adds up correctly in linear values, not in the camera's sRGB values.
+// shortcut: assumes the webcam uses the standard sRGB curve, calibrate if recoloured areas look wrong.
+const toLinear = Float32Array.from({ length: 256 }, (_, i) => {
+  const v = i / 255;
+  return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+});
+const toSrgb = v => 255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
+
+// Inputs are linear RGB arrays of the same length.
+function analyse(on, off, on2) {
+  let sumOn = 0, sumLamp = 0, sumRepeat = 0, brighter = 0, clipped = 0;
+  for (let i = 0; i < on.length; i++) {
+    sumOn += on[i];
+    sumLamp += on[i] - off[i];
+    sumRepeat += Math.abs(on2[i] - on[i]);
+    if (off[i] - on[i] > 0.01) brighter++;
+    if (i % 3 === 0 && Math.max(on[i], on[i + 1], on[i + 2]) > 0.97) clipped++;
+  }
+  return {
+    lampShare: sumOn ? sumLamp / sumOn : 0,
+    repeatError: sumLamp > 0 ? sumRepeat / sumLamp : Infinity,
+    brighter: brighter / on.length,
+    clipped: clipped / (on.length / 3),
+  };
+}
+
+const nextFrame = () => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('The camera stopped sending video.')), 5000);
+  video.requestVideoFrameCallback(() => { clearTimeout(timer); resolve(); });
+});
+
+const grab = document.createElement('canvas');
+const grabCtx = grab.getContext('2d', { willReadFrequently: true });
+
+async function capture() {
+  const n = W * H * 3, sum = new Float32Array(n), squares = new Float32Array(n);
+  await nextFrame();
+  const start = performance.now();
+  for (let f = 0; f < FRAMES; f++) {
+    await nextFrame();
+    grabCtx.drawImage(video, 0, 0, W, H);
+    const d = grabCtx.getImageData(0, 0, W, H).data;
+    for (let p = 0, i = 0; p < d.length; p += 4)
+      for (let c = 0; c < 3; c++, i++) {
+        const v = toLinear[d[p + c]];
+        sum[i] += v;
+        squares[i] += v * v;
+      }
+  }
+  const fps = FRAMES * 1000 / (performance.now() - start);
+  let noise = 0;
+  for (let i = 0; i < n; i++) {
+    sum[i] /= FRAMES;
+    noise += Math.sqrt(Math.max(0, squares[i] / FRAMES - sum[i] ** 2));
+  }
+  return { mean: sum, noise: noise / n, fps };
+}
+
+function paint(id, pixel) {
+  const canvas = $(id);
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d'), image = ctx.createImageData(W, H);
+  for (let p = 0, i = 0; p < image.data.length; p += 4, i += 3) {
+    for (let c = 0; c < 3; c++) image.data[p + c] = toSrgb(Math.max(0, pixel(i + c, c)));
+    image.data[p + 3] = 255;
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+let track, original;
+const LOCKS = [['exposureMode', 'exposureTime'], ['whiteBalanceMode', 'colorTemperature'], ['focusMode', 'focusDistance']];
+
+async function lock() {
+  const caps = track.getCapabilities(), result = {};
+  original = track.getSettings();
+  for (const [mode, value] of LOCKS) {
+    if (!caps[mode]) { result[mode] = 'not offered by this camera'; continue; }
+    if (!caps[mode].includes('manual')) { result[mode] = 'only offers ' + caps[mode].join(', '); continue; }
+    const wanted = { [mode]: 'manual' };
+    if (original[value] !== undefined) wanted[value] = original[value];
+    try {
+      await track.applyConstraints({ advanced: [...applied, wanted] });
+      applied.push(wanted);
+    } catch (e) { result[mode] = 'refused: ' + e.message; }
+  }
+  await sleep(1000);
+  for (const [mode] of LOCKS) result[mode] ??= track.getSettings()[mode] === 'manual' ? 'locked' : 'ignored the request';
+  return result;
+}
+const applied = [];
+
+// Some webcams keep manual settings after the page closes, so put them back.
+async function release() {
+  if (!track) return;
+  const t = track;
+  track = null;
+  const back = applied.map(w => { const mode = Object.keys(w)[0]; return { [mode]: original[mode] }; });
+  try { if (back.length) await t.applyConstraints({ advanced: back }); } catch (e) { console.warn(e); }
+  t.stop();
+}
+addEventListener('pagehide', release);
+
+const clicked = label => new Promise(resolve => {
+  button.textContent = label;
+  button.disabled = false;
+  button.onclick = () => { button.disabled = true; resolve(); };
+});
+
+async function captureAfterCountdown() {
+  for (let s = 3; s > 0; s--) { say(`Keep still and out of view. Capturing in ${s}…`); await sleep(1000); }
+  say('Capturing…');
+  return capture();
+}
+
+function report(locks, on, off, on2) {
+  const r = analyse(on.mean, off.mean, on2.mean);
+  const pct = v => Number.isFinite(v) ? (v * 100).toFixed(1) + '%' : 'n/a';
+  const locked = locks.exposureMode === 'locked' && locks.whiteBalanceMode === 'locked';
+  const fps = Math.min(on.fps, off.fps, on2.fps);
+  const lampMean = on.mean.reduce((a, b) => a + b, 0) / on.mean.length * r.lampShare;
+  const noise = lampMean > 0 ? on.noise / lampMean : Infinity;
+  const checks = [
+    ['Exposure and white balance locked', locked, `Exposure: ${locks.exposureMode}. White balance: ${locks.whiteBalanceMode}. Focus: ${locks.focusMode}.`],
+    ['Lamp makes a clear difference', r.lampShare >= 0.1, `${pct(r.lampShare)} of the light (needs 10%)`],
+    ['Nothing got brighter with the lamp off', r.brighter <= 0.02, `${pct(r.brighter)} of the picture (limit 2%)`],
+    ['Same picture when the lamp came back on', r.repeatError <= 0.1, `${pct(r.repeatError)} difference (limit 10%)`],
+    ['Few washed-out bright spots', r.clipped <= 0.05, `${pct(r.clipped)} of the picture (limit 5%)`],
+    ['Low image noise', noise <= 0.15, `${pct(noise)} of the lamp's light (limit 15%)`],
+    ['Smooth video', fps >= 25, `${fps.toFixed(1)} frames per second (needs 25)`],
+  ];
+  $('rows').replaceChildren(...checks.map(([name, ok, detail]) => {
+    const row = document.createElement('tr');
+    for (const text of [name, ok ? '✅ Pass' : '❌ Problem', detail]) row.insertCell().textContent = text;
+    return row;
+  }));
+  const lamp = i => on.mean[i] - off.mean[i], red = [1, 0.05, 0.02];
+  paint('cOn', i => on.mean[i]);
+  paint('cOff', i => off.mean[i]);
+  paint('cLamp', lamp);
+  paint('cRed', (i, c) => off.mean[i] + Math.max(0, lamp(i)) * red[c]);
+  $('report').hidden = false;
+  const failed = checks.filter(c => !c[1]).length;
+  say(failed ? `Done. ${failed} of ${checks.length} checks found a problem.` : 'Done. Every check passed.');
+}
+
+async function run() {
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+  track = stream.getVideoTracks()[0];
+  video.srcObject = stream;
+  await video.play();
+  H = Math.round(W * video.videoHeight / video.videoWidth);
+  grab.width = W; grab.height = H;
+
+  say('Check the lamp is ON and you can see it, or its glow, in the picture.');
+  await clicked('The lamp is on');
+  say('Letting the camera settle, then locking it…');
+  await sleep(2000);
+  const locks = await lock();
+  const on = await captureAfterCountdown();
+
+  say('Now turn the lamp OFF. Leave everything else alone, including the laptop.');
+  await clicked('The lamp is off');
+  const off = await captureAfterCountdown();
+
+  say('Last step: turn the lamp back ON.');
+  await clicked('The lamp is back on');
+  const on2 = await captureAfterCountdown();
+
+  report(locks, on, off, on2);
+}
+
+async function main() {
+  for (let label = 'Start camera'; ; label = 'Run again') {
+    await clicked(label);
+    $('report').hidden = true;
+    applied.length = 0;
+    try { await run(); }
+    catch (e) { say(e.name === 'NotAllowedError' ? 'Camera access was blocked. Allow it in the address bar, then try again.' : 'Test stopped: ' + e.message); }
+    await release();
+  }
+}
+
+// Open camera-test.html#selftest to check the maths without a camera.
+function selfTest() {
+  const near = (a, b) => { if (!(Math.abs(a - b) < 1e-5)) throw new Error(`expected ${b}, got ${a}`); };
+  const f = (...v) => Float32Array.from(v);
+  const on = f(0.5, 0.5, 0.5, 0.2, 0.2, 0.2), off = f(0.1, 0.1, 0.1, 0.2, 0.2, 0.2);
+  const good = analyse(on, off, on);
+  near(good.lampShare, 1.2 / 2.1); near(good.brighter, 0); near(good.repeatError, 0); near(good.clipped, 0);
+  // Auto-exposure left running brightens the area the lamp never lit.
+  near(analyse(on, off.map(v => v * 1.5), on).brighter, 0.5);
+  near(analyse(f(1, 0.5, 0.5, 0.2, 0.2, 0.2), off, on).clipped, 0.5);
+  near(analyse(on, on, on).repeatError === Infinity ? 1 : 0, 1);
+  for (let i = 0; i < 256; i++) if (Math.round(toSrgb(toLinear[i])) !== i) throw new Error('sRGB round trip ' + i);
+  say('Self-test passed');
+}
+if (location.hash === '#selftest') selfTest(); else main();
+</script>
+</html>
